@@ -9,17 +9,19 @@ use Illuminate\Support\Facades\Http;
 
 class HolidayService
 {
+    protected ?array $customHolidaysMemory = null;
+
     // Cek apakah tanggal merupakan hari akhir pekan (Sabtu atau Minggu)
     public function isWeekend(Carbon|string $date): bool
     {
         return Carbon::parse($date)->isWeekend();
     }
 
-    // Ambil daftar hari libur nasional tahun tertentu dari API atau cache
+    // Ambil daftar hari libur nasional tahun tertentu dari API/cache + penyesuaian Admin real-time
     public function getYearHolidays(int $year): array
     {
-        return Cache::remember("national_holidays_v3_{$year}", now()->addDays(30), function () use ($year) {
-            $holidays = [];
+        $holidays = Cache::remember("national_holidays_base_v4_{$year}", now()->addDays(30), function () use ($year) {
+            $base = [];
 
             // 1. Coba DayOff API Indonesia (SKB 3 Menteri)
             try {
@@ -27,7 +29,7 @@ class HolidayService
                 if ($response->successful() && is_array($response->json())) {
                     foreach ($response->json() as $item) {
                         if (!empty($item['tanggal']) && !empty($item['keterangan'])) {
-                            $holidays[$item['tanggal']] = [
+                            $base[$item['tanggal']] = [
                                 'name' => $item['keterangan'],
                                 'is_cuti' => !empty($item['is_cuti']),
                             ];
@@ -39,13 +41,13 @@ class HolidayService
             }
 
             // 2. Jika DayOff API kosong, coba Nager.Date API
-            if (empty($holidays)) {
+            if (empty($base)) {
                 try {
                     $response = Http::timeout(3)->get("https://date.nager.at/api/v3/PublicHolidays/{$year}/ID");
                     if ($response->successful() && is_array($response->json())) {
                         foreach ($response->json() as $item) {
                             if (!empty($item['date']) && (!empty($item['localName']) || !empty($item['name']))) {
-                                $holidays[$item['date']] = [
+                                $base[$item['date']] = [
                                     'name' => $item['localName'] ?? $item['name'],
                                     'is_cuti' => false,
                                 ];
@@ -58,60 +60,93 @@ class HolidayService
             }
 
             // 3. Jika API eksternal belum memuat data, gunakan fallback database mandiri
-            if (empty($holidays)) {
-                $holidays = $this->getFallbackYearHolidays($year);
+            if (empty($base)) {
+                $base = $this->getFallbackYearHolidays($year);
             }
 
             // 4. Pastikan jadwal cuti bersama resmi SKB 3 Menteri selalu tergabung
             $cutiBersamaList = $this->getOfficialCutiBersama($year);
             foreach ($cutiBersamaList as $date => $name) {
-                if (!isset($holidays[$date]) || empty($holidays[$date]['is_cuti'])) {
-                    $holidays[$date] = [
+                if (!isset($base[$date]) || empty($base[$date]['is_cuti'])) {
+                    $base[$date] = [
                         'name' => $name,
                         'is_cuti' => true,
                     ];
                 }
             }
 
-            // 5. Gabungkan penyesuaian khusus dari Admin (sesuai Panduan Update Kalender)
-            $customHolidays = $this->getCustomHolidays();
-            foreach ($customHolidays as $date => $custom) {
-                $dateYear = (int) substr($date, 0, 4);
-                if ($dateYear === $year) {
-                    if (!empty($custom['is_deleted'])) {
-                        // Jika admin menghapus libur / menjadikannya hari kerja normal
-                        unset($holidays[$date]);
-                    } else {
-                        $holidays[$date] = [
-                            'name' => $custom['name'],
-                            'is_cuti' => !empty($custom['is_cuti']),
-                            'is_custom' => true,
-                        ];
-                    }
+            return $base;
+        });
+
+        // 5. Gabungkan penyesuaian khusus Admin secara real-time di luar cache 30 hari
+        $customHolidays = $this->getCustomHolidays();
+        foreach ($customHolidays as $date => $custom) {
+            $dateYear = (int) substr($date, 0, 4);
+            if ($dateYear === $year) {
+                if (!empty($custom['is_deleted'])) {
+                    unset($holidays[$date]);
+                } else {
+                    $holidays[$date] = [
+                        'name' => $custom['name'],
+                        'is_cuti' => !empty($custom['is_cuti']),
+                        'is_custom' => true,
+                    ];
                 }
             }
+        }
 
-            ksort($holidays);
-            return $holidays;
-        });
+        ksort($holidays);
+        return $holidays;
     }
 
     /**
-     * Ambil data penyesuaian hari libur yang disimpan oleh Admin
+     * Ambil data penyesuaian hari libur yang disimpan oleh Admin (selalu sinkron lintas container via DB Cache Supabase)
      */
     public function getCustomHolidays(): array
     {
+        if ($this->customHolidaysMemory !== null) {
+            return $this->customHolidaysMemory;
+        }
+
+        $cacheKey = 'workleave_custom_holidays_v1';
+
+        // 1. Prioritaskan store database (tabel cache di Supabase) agar selalu persisten di Vercel meski CACHE_STORE=array
+        try {
+            $cached = Cache::store('database')->get($cacheKey);
+            if (is_array($cached)) {
+                return $this->customHolidaysMemory = $cached;
+            }
+        } catch (\Throwable $e) {
+            // Lanjut ke cache default / file lokal
+        }
+
+        try {
+            $cachedDefault = Cache::get($cacheKey);
+            if (is_array($cachedDefault)) {
+                return $this->customHolidaysMemory = $cachedDefault;
+            }
+        } catch (\Throwable $e) {
+        }
+
+        // 2. Fallback ke file JSON lokal
         $filePath = storage_path('app/custom_holidays.json');
         if (!file_exists($filePath)) {
-            return [];
+            return $this->customHolidaysMemory = [];
         }
 
         try {
             $content = file_get_contents($filePath);
             $data = json_decode($content, true);
-            return is_array($data) ? $data : [];
+            $result = is_array($data) ? $data : [];
+
+            try {
+                Cache::store('database')->forever($cacheKey, $result);
+            } catch (\Throwable $e) {
+            }
+
+            return $this->customHolidaysMemory = $result;
         } catch (\Throwable $e) {
-            return [];
+            return $this->customHolidaysMemory = [];
         }
     }
 
@@ -120,7 +155,7 @@ class HolidayService
      */
     public function saveCustomHoliday(string $date, string $name, bool $isCuti): bool
     {
-        $filePath = storage_path('app/custom_holidays.json');
+        $this->customHolidaysMemory = null;
         $holidays = $this->getCustomHolidays();
 
         $holidays[$date] = [
@@ -130,16 +165,36 @@ class HolidayService
             'updated_at' => now()->toIso8601String(),
         ];
 
-        if (!is_dir(dirname($filePath))) {
-            mkdir(dirname($filePath), 0755, true);
+        $savedToDb = false;
+        try {
+            Cache::store('database')->forever('workleave_custom_holidays_v1', $holidays);
+            $savedToDb = true;
+        } catch (\Throwable $e) {
         }
 
-        $result = file_put_contents($filePath, json_encode($holidays, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) !== false;
+        $savedToCache = false;
+        try {
+            Cache::forever('workleave_custom_holidays_v1', $holidays);
+            $savedToCache = true;
+        } catch (\Throwable $e) {
+        }
 
+        $savedToFile = false;
+        try {
+            $filePath = storage_path('app/custom_holidays.json');
+            if (!is_dir(dirname($filePath))) {
+                mkdir(dirname($filePath), 0755, true);
+            }
+            $savedToFile = file_put_contents($filePath, json_encode($holidays, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) !== false;
+        } catch (\Throwable $e) {
+        }
+
+        $this->customHolidaysMemory = $holidays;
         $year = (int) substr($date, 0, 4);
         Cache::forget("national_holidays_v3_{$year}");
+        Cache::forget("national_holidays_base_v4_{$year}");
 
-        return $result;
+        return $savedToDb || $savedToCache || $savedToFile;
     }
 
     /**
@@ -147,11 +202,10 @@ class HolidayService
      */
     public function deleteCustomHoliday(string $date, bool $markAsWorkday = true): bool
     {
-        $filePath = storage_path('app/custom_holidays.json');
+        $this->customHolidaysMemory = null;
         $holidays = $this->getCustomHolidays();
 
         if ($markAsWorkday) {
-            // Tandai is_deleted = true agar menimpa API hari libur bawaan (menjadi hari kerja normal)
             $holidays[$date] = [
                 'name' => 'Hari Kerja Normal',
                 'is_cuti' => false,
@@ -162,16 +216,36 @@ class HolidayService
             unset($holidays[$date]);
         }
 
-        if (!is_dir(dirname($filePath))) {
-            mkdir(dirname($filePath), 0755, true);
+        $savedToDb = false;
+        try {
+            Cache::store('database')->forever('workleave_custom_holidays_v1', $holidays);
+            $savedToDb = true;
+        } catch (\Throwable $e) {
         }
 
-        $result = file_put_contents($filePath, json_encode($holidays, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) !== false;
+        $savedToCache = false;
+        try {
+            Cache::forever('workleave_custom_holidays_v1', $holidays);
+            $savedToCache = true;
+        } catch (\Throwable $e) {
+        }
 
+        $savedToFile = false;
+        try {
+            $filePath = storage_path('app/custom_holidays.json');
+            if (!is_dir(dirname($filePath))) {
+                mkdir(dirname($filePath), 0755, true);
+            }
+            $savedToFile = file_put_contents($filePath, json_encode($holidays, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) !== false;
+        } catch (\Throwable $e) {
+        }
+
+        $this->customHolidaysMemory = $holidays;
         $year = (int) substr($date, 0, 4);
         Cache::forget("national_holidays_v3_{$year}");
+        Cache::forget("national_holidays_base_v4_{$year}");
 
-        return $result;
+        return $savedToDb || $savedToCache || $savedToFile;
     }
 
     // Cek apakah tanggal merupakan hari libur nasional Indonesia
@@ -180,12 +254,23 @@ class HolidayService
         return $this->getHolidayName($date) !== null;
     }
 
-    // Ambil nama hari libur nasional Indonesia
+    // Ambil nama hari libur nasional Indonesia (memprioritaskan penyesuaian Admin)
     public function getHolidayName(Carbon|string $date): ?string
     {
         $cDate = Carbon::parse($date);
         $dateStr = $cDate->toDateString();
         $year = (int) $cDate->format('Y');
+
+        // Prioritaskan data penyesuaian Admin langsung (tambah, edit, maupun hapus)
+        $customHolidays = $this->getCustomHolidays();
+        if (isset($customHolidays[$dateStr])) {
+            if (!empty($customHolidays[$dateStr]['is_deleted'])) {
+                return null;
+            }
+            if (!empty($customHolidays[$dateStr]['name'])) {
+                return $customHolidays[$dateStr]['name'];
+            }
+        }
 
         // 1. Cek dari API hari libur (DayOff / Nager.Date via Cache)
         $apiHolidays = $this->getYearHolidays($year);
